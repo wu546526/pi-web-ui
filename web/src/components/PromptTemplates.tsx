@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { FiEdit2, FiPlus, FiRotateCcw, FiSend, FiTrash2, FiX } from "react-icons/fi";
 import { useT, type Translate } from "../i18n";
 import { randomUuid } from "../uuid";
-import { appUrl } from "../base-url";
+import { apiFetch } from "../api-client";
 import {
 	COMMON_TEMPLATE_VARIABLES,
 	normalizeTemplateCommand,
@@ -143,6 +143,61 @@ function isFullTemplate(s: StoredTemplate): s is StoredTemplate & { title: strin
 	return typeof s.title === "string";
 }
 
+/** 安全解析响应体：兼容纯文本响应与仅提供 `.json()` 的测试 mock。 */
+async function parseJsonBody(response: Response): Promise<{ templates?: unknown; error?: string }> {
+	if (typeof response.text === "function") {
+		const text = await response.text();
+		if (!text) return {};
+		try {
+			return JSON.parse(text);
+		} catch {
+			return {};
+		}
+	}
+	if (typeof response.json === "function") {
+		try {
+			return (await response.json()) ?? {};
+		} catch {
+			return {};
+		}
+	}
+	return {};
+}
+
+/** 把非 2xx 响应转成可读错误消息：优先取服务端 JSON 的 error 字段，
+ *  否则带上状态码与响应体片段（截断到 120 字符），便于定位鉴权失败等场景。 */
+async function describeHttpError(response: Response): Promise<string> {
+	let body = "";
+	if (typeof response.text === "function") {
+		try {
+			body = (await response.text()).trim();
+		} catch {}
+	} else if (typeof response.json === "function") {
+		try {
+			const parsed = await response.json();
+			if (parsed && typeof parsed.error === "string" && parsed.error) return parsed.error;
+		} catch {}
+	}
+	if (body) {
+		try {
+			const parsed = JSON.parse(body);
+			if (parsed && typeof parsed.error === "string" && parsed.error) return parsed.error;
+		} catch {}
+	}
+	const snippet = body ? `: ${body.slice(0, 120)}` : "";
+	return `HTTP ${response.status}${snippet}`;
+}
+
+/** 校验并解出模板列表（先判 ok，再按响应体格式安全解析）。 */
+async function readTemplatesResponse(response: Response): Promise<StoredTemplate[]> {
+	// 401 等鉴权失败返回的是纯文本（"unauthorized: PI_WEB_TOKEN required …"），
+	// 直接 json() 会抛 SyntaxError 掩盖真实原因——先判 ok，再按内容类型安全解析。
+	if (!response.ok) throw new Error(await describeHttpError(response));
+	const data = await parseJsonBody(response);
+	if (!Array.isArray(data.templates)) throw new Error("Invalid prompt templates response");
+	return data.templates;
+}
+
 interface TemplateApi {
 	templates: Template[];
 	fill: (text: string) => void;
@@ -172,15 +227,9 @@ export function TemplateProvider({ children, currentModelId }: { children: React
 		pendingWrite.current = true;
 		storageGeneration.current++;
 		try {
-			const response = await fetch(appUrl("/api/prompt-templates"), {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify(body),
-			});
-			const data = await response.json();
-			if (!response.ok) throw new Error(data.error || response.statusText);
-			if (!Array.isArray(data.templates)) throw new Error("Invalid prompt templates response");
-			setStored(data.templates);
+			const response = await apiFetch("/api/prompt-templates", { body });
+			const templates = await readTemplatesResponse(response);
+			setStored(templates);
 			setStorageError("");
 			return true;
 		} catch (error) {
@@ -203,12 +252,10 @@ export function TemplateProvider({ children, currentModelId }: { children: React
 			if (pendingWrite.current) return;
 			const generation = ++storageGeneration.current;
 			try {
-				const response = await fetch(appUrl("/api/prompt-templates"));
-				const data = await response.json();
-				if (!response.ok) throw new Error(data.error || response.statusText);
-				if (!Array.isArray(data.templates)) throw new Error("Invalid prompt templates response");
+				const response = await apiFetch("/api/prompt-templates");
+				const templates = await readTemplatesResponse(response);
 				if (!disposed && !pendingWrite.current && generation === storageGeneration.current) {
-					setStored(data.templates);
+					setStored(templates);
 					setStorageError("");
 				}
 			} catch (error) {
